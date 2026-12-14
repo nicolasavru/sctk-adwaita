@@ -916,7 +916,16 @@ mod tests {
     use super::*;
 
     pub mod utils {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::path::PathBuf;
+        use std::process::Command;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
         use tiny_skia::Pixmap;
+
+        const CHILD_ENV_VAR: &str = "SCTK_ADWAITA_CACHE_TEST_CHILD";
 
         #[track_caller]
         pub fn png_check(expected_path: &str, got_path: &str, got: &[u8]) {
@@ -927,6 +936,84 @@ mod tests {
 
             if expected != got {
                 panic!("Mismatch in the file: {got_path} != {expected_path}");
+            }
+        }
+
+        pub fn is_stubbed_test_child() -> bool {
+            std::env::var_os(CHILD_ENV_VAR).is_some()
+        }
+
+        pub fn shell_quote(path: &Path) -> String {
+            format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+        }
+
+        pub struct StubBinDir {
+            path: PathBuf,
+        }
+
+        impl StubBinDir {
+            fn count_path(&self, name: &str) -> PathBuf {
+                self.path.join(format!("{name}.count"))
+            }
+
+            pub fn new(prefix: &str) -> Self {
+                static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "sctk-adwaita-test-{prefix}-{}-{id}",
+                    std::process::id(),
+                ));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Self { path }
+            }
+
+            /// Create an executable stub binary in this directory that records
+            /// each invocation and executes `body`.
+            pub fn write_stub(&self, name: &str, body: &str) {
+                let count_file = shell_quote(&self.count_path(name));
+                let script = format!("#!/bin/sh\nprintf '1\\n' >> {count_file}\n{body}\n");
+                let bin_path = self.path.join(name);
+                std::fs::write(&bin_path, script).unwrap();
+                std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+
+            pub fn invocation_count(&self, name: &str) -> usize {
+                match std::fs::read_to_string(self.count_path(name)) {
+                    Ok(content) => content.lines().count(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                    Err(err) => panic!("Failed to read invocation count for {name}: {err}"),
+                }
+            }
+
+            /// Re-run `test_name` in a fresh child process whose `PATH` is
+            /// restricted to this stub directory.
+            pub fn run_test_child(&self, test_name: &str) {
+                let exe = std::env::current_exe().unwrap();
+                let output = Command::new(exe)
+                    .env("PATH", &self.path)
+                    .env(CHILD_ENV_VAR, "1")
+                    .args(["--exact", test_name, "--nocapture"])
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "Child test `{test_name}` failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    output.status,
+                );
+                assert!(
+                    stdout.contains("1 passed; 0 failed"),
+                    "Child test `{test_name}` did not run 1 passing test:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+            }
+        }
+
+        impl Drop for StubBinDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
             }
         }
     }

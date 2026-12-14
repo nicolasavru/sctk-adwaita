@@ -4,17 +4,29 @@
 //!
 //! Can fallback to a embedded Cantarell-Regular.ttf font (SIL Open Font Licence v1.1)
 //! if the system font doesn't work.
-use crate::title::{config, font_preference::FontPreference};
-use ab_glyph::{point, Font, FontRef, Glyph, PxScale, PxScaleFont, ScaleFont, VariableFont};
-use std::{fs::File, process::Command};
-use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
+use std::sync::Arc;
+
+use ab_glyph::point;
+use ab_glyph::Font;
+use ab_glyph::FontRef;
+use ab_glyph::Glyph;
+use ab_glyph::PxScale;
+use ab_glyph::PxScaleFont;
+use ab_glyph::ScaleFont;
+use ab_glyph::VariableFont;
+use tiny_skia::Color;
+use tiny_skia::Pixmap;
+use tiny_skia::PremultipliedColorU8;
+
+use crate::title::config;
+use crate::title::font_preference::FontPreference;
 
 const CANTARELL: &[u8] = include_bytes!("Cantarell-Regular.ttf");
 
 #[derive(Debug)]
 pub struct AbGlyphTitleText {
     title: String,
-    font: Option<(memmap2::Mmap, FontPreference)>,
+    font: Option<(Arc<memmap2::Mmap>, FontPreference)>,
     original_px_size: f32,
     size: PxScale,
     color: Color,
@@ -25,9 +37,7 @@ impl AbGlyphTitleText {
     pub fn new(color: Color) -> Self {
         let font_pref = config::titlebar_font().unwrap_or_default();
         let font_pref_pt_size = font_pref.pt_size;
-        let font = font_file_matching(&font_pref)
-            .and_then(|f| mmap(&f))
-            .map(|mmap| (mmap, font_pref));
+        let font = config::titlebar_font_mmap().map(|mmap| (mmap, font_pref));
 
         let size = parse_font(&font)
             .pt_to_px_scale(font_pref_pt_size)
@@ -167,7 +177,7 @@ impl AbGlyphTitleText {
 }
 
 /// Parse the memmapped system font or fallback to built-in cantarell.
-fn parse_font(sys_font: &Option<(memmap2::Mmap, FontPreference)>) -> FontRef<'_> {
+fn parse_font(sys_font: &Option<(Arc<memmap2::Mmap>, FontPreference)>) -> FontRef<'_> {
     match sys_font {
         Some((mmap, font_pref)) => {
             FontRef::try_from_slice(mmap)
@@ -194,24 +204,47 @@ fn parse_font(sys_font: &Option<(memmap2::Mmap, FontPreference)>) -> FontRef<'_>
     }
 }
 
-/// Font-config without dynamically linked dependencies
-fn font_file_matching(pref: &FontPreference) -> Option<File> {
-    let mut pattern = pref.name.clone();
-    if let Some(style) = &pref.style {
-        pattern.push(':');
-        pattern.push_str(style);
-    }
-    Command::new("fc-match")
-        .arg("-f")
-        .arg("%{file}")
-        .arg(&pattern)
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|path| File::open(path.trim()).ok())
-}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
 
-fn mmap(file: &File) -> Option<memmap2::Mmap> {
-    // Safety: System font files are not expected to be mutated during use
-    unsafe { memmap2::Mmap::map(file).ok() }
+    use std::path::Path;
+
+    use super::*;
+    use crate::tests::utils::is_stubbed_test_child;
+    use crate::tests::utils::shell_quote;
+    use crate::tests::utils::StubBinDir;
+
+    #[test]
+    fn new_reuses_cached_font_across_instances() {
+        if is_stubbed_test_child() {
+            let mut first = AbGlyphTitleText::new(Color::BLACK);
+            first.update_title("Hello");
+            assert!(first.pixmap().is_some());
+            let first_mmap = Arc::clone(&first.font.as_ref().expect("font should load").0);
+
+            for _ in 0..5 {
+                let mut next = AbGlyphTitleText::new(Color::BLACK);
+                next.update_title("World");
+                assert!(next.pixmap().is_some());
+                let next_mmap = &next.font.as_ref().expect("cached font should load").0;
+                assert!(Arc::ptr_eq(&first_mmap, next_mmap));
+            }
+            return;
+        }
+
+        let font_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/title/Cantarell-Regular.ttf");
+        let stubs = StubBinDir::new("ab-glyph-cache");
+        stubs.write_stub("gsettings", "printf \"'Cantarell Bold 12'\\n\"");
+        stubs.write_stub(
+            "fc-match",
+            &format!("printf '%s\\n' {}", shell_quote(&font_path)),
+        );
+        stubs.run_test_child(
+            "title::ab_glyph_renderer::tests::new_reuses_cached_font_across_instances",
+        );
+        assert_eq!(stubs.invocation_count("gsettings"), 1);
+        assert_eq!(stubs.invocation_count("fc-match"), 1);
+    }
 }

@@ -4,21 +4,32 @@
 //!
 //! Can fallback to an embedded Cantarell-Regular.ttf font (SIL Open Font Licence v1.1)
 //! if the system font doesn't work.
-use crate::title::{config, font_preference::FontPreference};
-use skrifa::{
-    instance::{Location, LocationRef, Size},
-    outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen},
-    MetadataProvider, Tag,
-};
-use std::{fs::File, process::Command};
-use tiny_skia::{Color, FillRule, Paint, Pixmap, Transform};
+use std::sync::Arc;
+
+use skrifa::instance::Location;
+use skrifa::instance::LocationRef;
+use skrifa::instance::Size;
+use skrifa::outline::DrawSettings;
+use skrifa::outline::HintingInstance;
+use skrifa::outline::HintingOptions;
+use skrifa::outline::OutlinePen;
+use skrifa::MetadataProvider;
+use skrifa::Tag;
+use tiny_skia::Color;
+use tiny_skia::FillRule;
+use tiny_skia::Paint;
+use tiny_skia::Pixmap;
+use tiny_skia::Transform;
+
+use crate::title::config;
+use crate::title::font_preference::FontPreference;
 
 const CANTARELL: &[u8] = include_bytes!("Cantarell-Regular.ttf");
 
 #[derive(Debug)]
 pub struct SkrifaTitleText {
     title: String,
-    font: Option<(memmap2::Mmap, FontPreference)>,
+    font: Option<(Arc<memmap2::Mmap>, FontPreference)>,
     original_px_size: f32,
     px_size: f32,
     color: Color,
@@ -29,9 +40,7 @@ impl SkrifaTitleText {
     pub fn new(color: Color) -> Self {
         let font_pref = config::titlebar_font().unwrap_or_default();
         let font_pref_pt_size = font_pref.pt_size;
-        let font = font_file_matching(&font_pref)
-            .and_then(|f| mmap(&f))
-            .map(|mmap| (mmap, font_pref));
+        let font = config::titlebar_font_mmap().map(|mmap| (mmap, font_pref));
 
         // Convert point size to pixel size.
         // 1pt = 1/72in, 1px = 1/96in, so px = pt * (96/72)
@@ -169,7 +178,9 @@ impl SkrifaTitleText {
 }
 
 /// Parse the memmapped system font or fallback to built-in Cantarell.
-fn parse_font<'a>(sys_font: &'a Option<(memmap2::Mmap, FontPreference)>) -> skrifa::FontRef<'a> {
+fn parse_font<'a>(
+    sys_font: &'a Option<(Arc<memmap2::Mmap>, FontPreference)>,
+) -> skrifa::FontRef<'a> {
     match sys_font {
         Some((mmap, _font_pref)) => skrifa::FontRef::from_index(mmap, 0).unwrap_or_else(|_| {
             #[allow(clippy::unwrap_used)]
@@ -178,28 +189,6 @@ fn parse_font<'a>(sys_font: &'a Option<(memmap2::Mmap, FontPreference)>) -> skri
         #[allow(clippy::unwrap_used)]
         _ => skrifa::FontRef::from_index(CANTARELL, 0).unwrap(),
     }
-}
-
-/// Font-config without dynamically linked dependencies
-fn font_file_matching(pref: &FontPreference) -> Option<File> {
-    let mut pattern = pref.name.clone();
-    if let Some(style) = &pref.style {
-        pattern.push(':');
-        pattern.push_str(style);
-    }
-    Command::new("fc-match")
-        .arg("-f")
-        .arg("%{file}")
-        .arg(&pattern)
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|path| File::open(path.trim()).ok())
-}
-
-fn mmap(file: &File) -> Option<memmap2::Mmap> {
-    // Safety: System font files are not expected to be mutated during use
-    unsafe { memmap2::Mmap::map(file).ok() }
 }
 
 /// A pen that draws skrifa glyph outlines into a `tiny_skia::PathBuilder`.
@@ -231,7 +220,12 @@ impl OutlinePen for PathPen<'_> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::path::Path;
+
     use super::*;
+    use crate::tests::utils::is_stubbed_test_child;
+    use crate::tests::utils::shell_quote;
+    use crate::tests::utils::StubBinDir;
 
     /// Helper to create a renderer using only the bundled Cantarell font.
     fn new_renderer() -> SkrifaTitleText {
@@ -298,5 +292,38 @@ mod tests {
         let metrics = font.metrics(Size::new(16.0), LocationRef::default());
         assert!(metrics.units_per_em > 0);
         assert!(metrics.ascent > 0.0);
+    }
+
+    #[test]
+    fn new_reuses_cached_font_across_instances() {
+        if is_stubbed_test_child() {
+            let mut first = SkrifaTitleText::new(Color::BLACK);
+            first.update_title("Hello");
+            assert!(first.pixmap().is_some());
+            let first_mmap = Arc::clone(&first.font.as_ref().expect("font should load").0);
+
+            for _ in 0..5 {
+                let mut next = SkrifaTitleText::new(Color::BLACK);
+                next.update_title("World");
+                assert!(next.pixmap().is_some());
+                let next_mmap = &next.font.as_ref().expect("cached font should load").0;
+                assert!(Arc::ptr_eq(&first_mmap, next_mmap));
+            }
+            return;
+        }
+
+        let font_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/title/Cantarell-Regular.ttf");
+        let stubs = StubBinDir::new("skrifa-cache");
+        stubs.write_stub("gsettings", "printf \"'Cantarell Bold 12'\\n\"");
+        stubs.write_stub(
+            "fc-match",
+            &format!("printf '%s\\n' {}", shell_quote(&font_path)),
+        );
+        stubs.run_test_child(
+            "title::skrifa_renderer::tests::new_reuses_cached_font_across_instances",
+        );
+        assert_eq!(stubs.invocation_count("gsettings"), 1);
+        assert_eq!(stubs.invocation_count("fc-match"), 1);
     }
 }
